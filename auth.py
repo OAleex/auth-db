@@ -1,55 +1,64 @@
 from flask import Flask, request, jsonify
 import psycopg2
 from datetime import datetime, timedelta
+import redis
+import secrets
+from cryptography.fernet import Fernet
 
 app = Flask(__name__)
 
 conn_string = "host=localhost dbname=auth_db user=postgres password=root"
+redis_client = redis.Redis(host='localhost', port=6379, db=0, decode_responses=True)
+cipher = Fernet(b'2wvK8jN5mQ3pR6tY9zA2cD5fH8kL1nP4sV7xB0eG3iM=')
 
-
-login_attempts = {}
+def encrypt_token(user_id, email):
+    data = f"{user_id}:{email}:{secrets.token_urlsafe(16)}"
+    return cipher.encrypt(data.encode()).decode()
 
 def check_rate_limit(ip):
-    now = datetime.now()
+    blocked_key = f"blocked:{ip}"
     
-    if ip in login_attempts:
-        attempts = login_attempts[ip]['count']
-        blocked_until = login_attempts[ip]['blocked_until']
-        
-        if blocked_until and now < blocked_until:
-            time_left = (blocked_until - now).seconds // 60
-            return False, f'Muitas tentativas. Bloqueado por mais {time_left} minutos'
-        
-        if blocked_until and now >= blocked_until:
-            login_attempts[ip] = {'count': 0, 'blocked_until': None}
-            return True, None
-        
-        if attempts >= 3:
-            login_attempts[ip]['blocked_until'] = now + timedelta(minutes=10)
-            return False, 'Muitas tentativas. Bloqueado por 10 minutos'
+    if redis_client.exists(blocked_key):
+        ttl = redis_client.ttl(blocked_key) // 60
+        return False, f'Bloqueado por mais {ttl} minutos'
+    
+    attempt_key = f"attempts:{ip}"
+    attempts = redis_client.incr(attempt_key)
+    redis_client.expire(attempt_key, 900)
+    
+    if attempts > 3:
+        redis_client.setex(blocked_key, 600, 1)
+        return False, 'Bloqueado por 10 minutos'
     
     return True, None
 
-def register_attempt(ip, success):
-    now = datetime.now()
+def check_throttle_me(token):
+    key = f"throttle:{token}"
+    now = datetime.now().timestamp()
     
-    if ip not in login_attempts:
-        login_attempts[ip] = {'count': 0, 'blocked_until': None}
-    if success:
-        login_attempts[ip] = {'count': 0, 'blocked_until': None}
-    else:
-        login_attempts[ip]['count'] += 1
+    redis_client.zremrangebyscore(key, 0, now - 60)
+    
+    if redis_client.zcard(key) >= 10:
+        return False, 'Limite de 10 req/min excedido'
+    
+    redis_client.zadd(key, {now: now})
+    redis_client.expire(key, 60)
+    return True, None
 
 @app.route('/api/v1/auth/signup', methods=['POST'])
 def signup():
     data = request.json
     conn = psycopg2.connect(conn_string)
     c = conn.cursor()
+    
     c.execute("CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, email TEXT, doc_number TEXT, password TEXT, username TEXT, full_name TEXT, loggedin BOOLEAN DEFAULT FALSE, created_at TEXT, updated_at TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS tokens (id SERIAL PRIMARY KEY, id_user INT, token TEXT, created_at TEXT)")
-    token = data['email']
+    
     c.execute(f"INSERT INTO users (email, doc_number, password, username, full_name, created_at) VALUES ('{data['email']}', '{data['doc_number']}', '{data['password']}', '{data['username']}', '{data['full_name']}', '{datetime.now()}') RETURNING id")
     user_id = c.fetchone()[0]
+    
+    token = encrypt_token(user_id, data['email'])
+    
     c.execute(f"INSERT INTO tokens (id_user, token, created_at) VALUES ({user_id}, '{token}', '{datetime.now()}')")
     c.execute(f"UPDATE users SET loggedin = TRUE WHERE id = {user_id}")
     conn.commit()
@@ -62,7 +71,7 @@ def signup():
 def login():
 
     ip = request.remote_addr
-
+    
     allowed, message = check_rate_limit(ip)
     if not allowed:
         return jsonify({'error': message}), 429
@@ -75,20 +84,24 @@ def login():
     
     if not user:
         conn.close()
-        register_attempt(ip, False)
-        return jsonify({'error': 'nao eh esse usuario, nao!'}), 401
+        return jsonify({'error': 'Credenciais invalidas'}), 401
     
     c.execute(f"SELECT token FROM tokens WHERE id_user = {user[0]}")
     token = c.fetchone()[0]
     conn.close()
     
-    register_attempt(ip, True)
+    redis_client.delete(f"attempts:{ip}", f"blocked:{ip}")
     
     return jsonify({'token': token}), 200
 
 @app.route('/api/v1/auth/me', methods=['GET'])
 def get_user():
-    token = request.headers.get('Authorization', '').replace('SDWork ', '').strip() 
+    token = request.headers.get('Authorization', '').replace('SDWork ', '').strip()
+    
+    allowed, message = check_throttle_me(token)
+    if not allowed:
+        return jsonify({'error': message}), 429
+    
     conn = psycopg2.connect(conn_string)
     c = conn.cursor()
     c.execute(f"SELECT u.id, u.email, u.doc_number, u.username, u.full_name, u.loggedin, u.created_at, u.updated_at FROM users u JOIN tokens t ON u.id = t.id_user WHERE t.token = '{token}'")
@@ -96,15 +109,17 @@ def get_user():
     conn.close()
 
     if not user:
-        return jsonify({'error': 'Token ruim'}), 400
+        return jsonify({'error': 'Token invalido'}), 400
     
-    return jsonify({
-        'id': user[0],'email': user[1],'doc_number': user[2],'username': user[3],'full_name': user[4],'loggedin': user[5],'created_at': user[6],'updated_at': user[7]}), 200
-
+    return jsonify({'id': user[0],'email': user[1],'doc_number': user[2],'username': user[3],'full_name': user[4],'loggedin': user[5],'created_at': user[6],'updated_at': user[7]}), 200
 
 @app.route('/api/v1/auth/recuperar-senha', methods=['POST'])
 def recuperar_senha():
     data = request.json
+    
+    if not data.get('document') or not data.get('email') or not data.get('new_password'):
+        return jsonify({'error': 'Campos obrigatorios faltando'}), 400
+    
     conn = psycopg2.connect(conn_string)
     c = conn.cursor()
     c.execute(f"SELECT id FROM users WHERE doc_number = '{data['document']}' AND email = '{data['email']}'")
