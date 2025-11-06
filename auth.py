@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import redis
 import secrets
 from cryptography.fernet import Fernet
+import bcrypt
 
 app = Flask(__name__)
 
@@ -69,29 +70,57 @@ def signup():
 
 @app.route('/api/v1/auth/login', methods=['POST'])
 def login():
-
     ip = request.remote_addr
-    
+
     allowed, message = check_rate_limit(ip)
     if not allowed:
         return jsonify({'error': message}), 429
-    
-    data = request.json
+
+    data = request.json or {}
+    login_email = data.get('login')
+    password = data.get('password')
+    if not login_email or not password:
+        return jsonify({'error': 'Campos obrigatorios faltando'}), 400
+
     conn = psycopg2.connect(conn_string)
     c = conn.cursor()
-    c.execute(f"SELECT id FROM users WHERE email = '{data['login']}' AND password = '{data['password']}'")
-    user = c.fetchone()
-    
-    if not user:
+
+    c.execute("SELECT id, password FROM users WHERE email = %s", (login_email,))
+    row = c.fetchone()
+
+    if not row:
         conn.close()
         return jsonify({'error': 'Credenciais invalidas'}), 401
-    
-    c.execute(f"SELECT token FROM tokens WHERE id_user = {user[0]}")
-    token = c.fetchone()[0]
+
+    user_id, stored_password = row[0], row[1] or ''
+
+    is_valid = False
+    try:
+        if stored_password.startswith("$2"):
+            is_valid = bcrypt.checkpw(password.encode('utf-8'), stored_password.encode('utf-8'))
+        else:
+            is_valid = (stored_password == password)
+    except Exception:
+        is_valid = False
+
+    if not is_valid:
+        conn.close()
+        return jsonify({'error': 'Credenciais invalidas'}), 401
+
+    c.execute("SELECT token FROM tokens WHERE id_user = %s", (user_id,))
+    row = c.fetchone()
+    if row:
+        token = row[0]
+    else:
+        token = encrypt_token(user_id, login_email)
+        c.execute("INSERT INTO tokens (id_user, token, created_at) VALUES (%s, %s, %s)", (user_id, token, str(datetime.now())))
+        c.execute("UPDATE users SET loggedin = TRUE WHERE id = %s", (user_id,))
+        conn.commit()
+
     conn.close()
-    
+
     redis_client.delete(f"attempts:{ip}", f"blocked:{ip}")
-    
+
     return jsonify({'token': token}), 200
 
 @app.route('/api/v1/auth/me', methods=['GET'])
@@ -154,6 +183,74 @@ def logout():
     conn.close()  
     
     return jsonify({'message': 'Logout realizado'}), 200
+
+@app.route('/api/v1/auth/request-password-reset', methods=['POST'])
+def request_password_reset():
+    data = request.json or {}
+    email = data.get('email')
+    document = data.get('document')
+
+    generic_response = jsonify({'message': 'Se os dados existirem, enviaremos instruções.'}), 200
+
+    if not email or not document:
+        return generic_response
+
+    try:
+        conn = psycopg2.connect(conn_string)
+        c = conn.cursor()
+        c.execute("SELECT id FROM users WHERE email = %s AND doc_number = %s", (email, document))
+        row = c.fetchone()
+
+        if not row:
+            conn.close()
+            return generic_response
+
+        user_id = row[0]
+        reset_token = secrets.token_urlsafe(32)
+        redis_client.setex(f"pwdreset:{reset_token}", 900, user_id)
+
+        conn.close()
+
+        if app.debug:
+            return jsonify({'message': 'Se os dados existirem, enviaremos instruções.', 'debug_reset_token': reset_token}), 200
+
+        return generic_response
+    
+    except Exception:
+
+        return generic_response
+    
+
+@app.route('/api/v1/auth/confirm-password-reset', methods=['POST'])
+def confirm_password_reset():
+    data = request.json or {}
+    reset_token = data.get('reset_token')
+    new_password = data.get('new_password')
+
+    if not reset_token or not new_password:
+        return jsonify({'error': 'Campos obrigatorios faltando'}), 400
+
+    if len(new_password) < 8:
+        return jsonify({'error': 'Senha deve ter pelo menos 8 caracteres'}), 400
+
+    user_id = redis_client.get(f"pwdreset:{reset_token}")
+    if not user_id:
+        return jsonify({'error': 'Token invalido ou expirado'}), 400
+
+    hashed = bcrypt.hashpw(new_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
+    conn = psycopg2.connect(conn_string)
+    c = conn.cursor()
+
+    c.execute("UPDATE users SET password = %s, updated_at = %s WHERE id = %s", (hashed, str(datetime.now()), user_id))
+    c.execute("DELETE FROM tokens WHERE id_user = %s", (user_id,))
+    c.execute("UPDATE users SET loggedin = FALSE WHERE id = %s", (user_id,))
+    conn.commit()
+    conn.close()
+
+    redis_client.delete(f"pwdreset:{reset_token}")
+
+    return jsonify({'message': 'Senha atualizada com sucesso. Faça login novamente.'}), 200
 
 if __name__ == '__main__':
     print("Rodando na porta 5000")
